@@ -10,8 +10,8 @@ The bridge runs as a background process, listening for specific key events from 
 
 | Gesture | MIDI CC | Action in Ableton |
 | --- | --- | --- |
-| Knob rotate | — | AI Knob under the pointer via Hammerspoon |
-| Option + Shift + knob | — | Fine AI Knob via Hammerspoon |
+| Knob rotate | — | TotalMix Main volume globally via Hammerspoon and StudioMeterHost |
+| Option + Shift + knob | — | TotalMix Phones 1 volume globally via Hammerspoon and StudioMeterHost |
 | Ctrl + knob | 88 | Device navigation |
 | Cmd + knob | 80 | Track volume |
 | Cmd + Shift + knob | 85 | Track pan |
@@ -27,9 +27,9 @@ The bridge runs as a background process, listening for specific key events from 
 | F14 | 101 | Toggle metronome |
 | F15 | 102 | Toggle Main track Mono via a Utility device |
 
-The knob sends F17/F19 for rotation and F18 for a click. The bridge intercepts these knob events when Live is frontmost.
+The knob sends F17/F19 for rotation and F18 for a click. The bridge handles the Live-specific gestures when Live is frontmost.
 
-AI Knob rotation is sent directly to the matching [Hammerspoon configuration](https://github.com/miguelrodjim/les-macos-hammerspoon) that launches the bridge. Hammerspoon also handles Ctrl + NumPad 0 and F13. The remaining gestures use the virtual MIDI port.
+TotalMix volume changes are relative 1 dB steps and require StudioMeterHost running locally. The bridge is started by the matching [Hammerspoon configuration](https://github.com/miguelrodjim/les-macos-hammerspoon). Hammerspoon also handles Ctrl + NumPad 0 and F13.
 
 ## Requirements
 

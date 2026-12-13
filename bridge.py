@@ -114,7 +114,7 @@ def is_ableton_frontmost():
             if s:
                 bundle_id = s.decode('utf-8', errors='ignore').lower()
 
-        return ("ableton" in loc_name or "live" in loc_name or "com.ableton" in bundle_id)
+        return "ableton" in loc_name or "live" in loc_name or "com.ableton" in bundle_id
     except Exception:
         return False
 
@@ -173,6 +173,7 @@ class KeychronMidiBridge:
         self.ctrl_pressed = False
         self.cmd_pressed = False
         self.opt_pressed = False
+        self._f15_action = None
 
         self.tap_port = None
         self.tap_source = None
@@ -193,8 +194,6 @@ class KeychronMidiBridge:
 
         print(f"[MIDI] Channel: {self.channel + 1} (isolated from Arturia)")
         print("[READY] Control layers active:")
-        print("   - Knob alone          -> AI Knob (Hammerspoon)")
-        print("   - Option + Shift + Knob -> Fine AI Knob (Hammerspoon)")
         print("   - CTRL + Knob         -> Device/Plugin Navigation (CC 88)")
         print("   - CMD + Knob          -> Track Volume (CC 80, 0.5 dB steps)")
         print("   - CMD + Shift + Knob  -> Track Pan (CC 85, 5 pt steps)")
@@ -204,7 +203,7 @@ class KeychronMidiBridge:
         print("   - Ctrl+Cmd+Click(F18) -> Cycle Track Monitoring Mode (CC 103)")
         print("   - NumPad 1-9          -> Marker/Locator Jump 1-9 (CC 91-99)")
         print("   - F13                 -> Open Plugin Menu")
-        print("   - F14, F15            -> CC 101, 102 (free physical buttons)")
+        print("   - F14, F15            -> Metronome, Main Mono (CC 101, 102)")
         print("=" * 70)
 
     def _get_live_modifiers(self, event=None):
@@ -259,6 +258,10 @@ class KeychronMidiBridge:
             if keycode in (VK_F17, VK_F18, VK_F19):
                 if is_ableton_frontmost():
                     modifiers = self._get_live_modifiers(event)
+                    cmd, shift, ctrl, opt = modifiers
+                    if keycode != VK_F18 and not cmd and not ctrl and shift == opt:
+                        # Both global volume gestures belong to the Hammerspoon tap.
+                        return event
                     if event_type == kCGEventKeyDown:
                         if keycode == VK_F17:
                             self.event_queue.put(('rotate', False, modifiers))
@@ -331,8 +334,12 @@ class KeychronMidiBridge:
                 subprocess.run(["open", "hammerspoon://pluginmenu"])
             elif key == keyboard.Key.f14:
                 self._send_button_press(CC_BTN_F14, "F14 Button")
-            elif key == keyboard.Key.f15:
-                self._send_button_press(CC_BTN_F15, "F15 Button")
+            elif key == keyboard.Key.f15 and self._f15_action is None:
+                cmd, shift, ctrl, opt = self._get_live_modifiers()
+                # Leave Command-F15 available without toggling Main Mono.
+                self._f15_action = 'ignored' if cmd and not (shift or ctrl or opt) else 'mono'
+                if self._f15_action == 'mono':
+                    self._send_button_press(CC_BTN_F15, "F15 Button")
         except Exception as e:
             print(f"[ERROR] handling key press: {e}")
 
@@ -354,7 +361,9 @@ class KeychronMidiBridge:
             elif key == keyboard.Key.f14:
                 self._send_button_release(CC_BTN_F14, "F14 Button")
             elif key == keyboard.Key.f15:
-                self._send_button_release(CC_BTN_F15, "F15 Button")
+                action, self._f15_action = self._f15_action, None
+                if action == 'mono':
+                    self._send_button_release(CC_BTN_F15, "F15 Button")
         except Exception:
             pass
 
@@ -396,11 +405,6 @@ class KeychronMidiBridge:
             msg = mido.Message('control_change', channel=self.channel, control=CC_CLIP_GAIN, value=val)
             self.outport.send(msg)
             print(f"{direction} | Option + Knob (Clip Gain) -> CC {CC_CLIP_GAIN} (Val {val})")
-
-        elif not cmd and not ctrl and shift == opt:
-            step = 2 if shift else 1
-            delta = step if clockwise else -step
-            print(f"AI_KNOB {delta}", flush=True)
 
     def _send_button_press(self, cc, name):
         print(f"[BTN] {name} Pressed -> CC {cc} (127)")
