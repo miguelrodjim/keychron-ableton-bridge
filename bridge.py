@@ -61,6 +61,7 @@ kCGEventKeyDown = 10
 kCGEventKeyUp = 11
 kCGEventTapDisabledByTimeout = 0xFFFFFFFF
 kCGEventTapDisabledByUserInput = 0xFFFFFFFE
+kCGKeyboardEventAutorepeat = 8
 kCGKeyboardEventKeycode = 9
 
 # Virtual Key Codes for Knob / Wheel
@@ -86,37 +87,38 @@ _msgSend_char_p = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_vo
 _NSWorkspace_class = objc.objc_getClass(b'NSWorkspace')
 _sel_sharedWorkspace = objc.sel_registerName(b'sharedWorkspace')
 _sel_frontmostApplication = objc.sel_registerName(b'frontmostApplication')
-_sel_localizedName = objc.sel_registerName(b'localizedName')
 _sel_bundleIdentifier = objc.sel_registerName(b'bundleIdentifier')
 _sel_UTF8String = objc.sel_registerName(b'UTF8String')
 
-def is_ableton_frontmost():
+ABLETON_BUNDLE_IDS = frozenset({
+    "com.ableton.live",
+})
+
+
+def get_frontmost_bundle_id():
     try:
         ws = _msgSend_void(_NSWorkspace_class, _sel_sharedWorkspace)
         if not ws:
-            return False
+            return ""
         app = _msgSend_void(ws, _sel_frontmostApplication)
         if not app:
-            return False
+            return ""
 
-        loc_name_ptr = _msgSend_void(app, _sel_localizedName)
         bundle_id_ptr = _msgSend_void(app, _sel_bundleIdentifier)
+        if not bundle_id_ptr:
+            return ""
 
-        loc_name = ""
-        if loc_name_ptr:
-            s = _msgSend_char_p(loc_name_ptr, _sel_UTF8String)
-            if s:
-                loc_name = s.decode('utf-8', errors='ignore').lower()
+        s = _msgSend_char_p(bundle_id_ptr, _sel_UTF8String)
+        if not s:
+            return ""
 
-        bundle_id = ""
-        if bundle_id_ptr:
-            s = _msgSend_char_p(bundle_id_ptr, _sel_UTF8String)
-            if s:
-                bundle_id = s.decode('utf-8', errors='ignore').lower()
-
-        return "ableton" in loc_name or "live" in loc_name or "com.ableton" in bundle_id
+        return s.decode('utf-8', errors='ignore').strip().lower()
     except Exception:
-        return False
+        return ""
+
+
+def is_ableton_frontmost():
+    return get_frontmost_bundle_id() in ABLETON_BUNDLE_IDS
 
 
 # CGEventTap callback prototype
@@ -165,15 +167,44 @@ CMD_KEYS   = {keyboard.Key.cmd, keyboard.Key.cmd_l, keyboard.Key.cmd_r}
 OPT_KEYS   = {keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r}
 
 
+MIN_STEP_SIZE = 1
+MAX_STEP_SIZE = 63
+MIN_MIDI_CHANNEL = 1
+MAX_MIDI_CHANNEL = 16
+
+
+def _validate_step_size(step_size):
+    if not (MIN_STEP_SIZE <= step_size <= MAX_STEP_SIZE):
+        raise ValueError(
+            f"Step size must be between {MIN_STEP_SIZE} and {MAX_STEP_SIZE}, got {step_size}."
+        )
+    return step_size
+
+
+def _validate_channel_index(channel):
+    if not (0 <= channel <= 15):
+        raise ValueError(
+            f"MIDI channel index must be between 0 and 15 (CLI {MIN_MIDI_CHANNEL}-{MAX_MIDI_CHANNEL}), got {channel}."
+        )
+    return channel
+
+
 class KeychronMidiBridge:
-    def __init__(self, step_size=1, channel=MIDI_CHANNEL):
-        self.step_size = step_size
-        self.channel = channel
-        self.shift_pressed = False
-        self.ctrl_pressed = False
-        self.cmd_pressed = False
-        self.opt_pressed = False
+    def __init__(self, step_size=1, channel=MIDI_CHANNEL, fallback_port=None):
+        self.step_size = _validate_step_size(step_size)
+        self.channel = _validate_channel_index(channel)
+        self.fallback_port = fallback_port
+        self._state_lock = threading.RLock()
+        self._pressed_shift = set()
+        self._pressed_ctrl = set()
+        self._pressed_cmd = set()
+        self._pressed_opt = set()
+        self._f13_active = False
+        self._f14_active = False
         self._f15_action = None
+        self._f18_tap_active = False
+        self._active_click_cc = None
+        self._active_numpad_ccs = {}
 
         self.tap_port = None
         self.tap_source = None
@@ -185,12 +216,7 @@ class KeychronMidiBridge:
         self.worker_thread = None
         self.running = False
 
-        try:
-            self.outport = mido.open_output(MIDI_PORT_NAME, virtual=True)
-            print(f"[MIDI] Virtual port created: '{MIDI_PORT_NAME}'")
-        except Exception as e:
-            print(f"[WARN] Could not create virtual port, falling back to default: {e}")
-            self.outport = mido.open_output()
+        self.outport = self._open_midi_output(fallback_port=fallback_port)
 
         print(f"[MIDI] Channel: {self.channel + 1} (isolated from Arturia)")
         print("[READY] Control layers active:")
@@ -206,16 +232,84 @@ class KeychronMidiBridge:
         print("   - F14, F15            -> Metronome, Main Mono (CC 101, 102)")
         print("=" * 70)
 
+    def _open_midi_output(self, fallback_port=None):
+        try:
+            outport = mido.open_output(MIDI_PORT_NAME, virtual=True)
+            print(f"[MIDI] Virtual port created: '{MIDI_PORT_NAME}'")
+            return outport
+        except Exception as virtual_err:
+            if fallback_port:
+                print(
+                    f"[WARN] Could not create virtual MIDI port '{MIDI_PORT_NAME}' ({virtual_err}). "
+                    f"Trying explicit fallback port '{fallback_port}'..."
+                )
+                try:
+                    outport = mido.open_output(fallback_port)
+                    print(f"[MIDI] Connected to fallback port: '{fallback_port}'")
+                    return outport
+                except Exception as fallback_err:
+                    raise RuntimeError(
+                        f"Failed to create virtual MIDI port '{MIDI_PORT_NAME}' ({virtual_err}) "
+                        f"and failed to open explicit fallback port '{fallback_port}' ({fallback_err}). "
+                        "Check CoreMIDI availability, macOS permissions, and python-rtmidi installation."
+                    ) from fallback_err
+
+            raise RuntimeError(
+                f"Failed to create virtual MIDI port '{MIDI_PORT_NAME}': {virtual_err}. "
+                "Refusing to fall back silently to an arbitrary system port. "
+                "Check CoreMIDI availability, macOS permissions, and python-rtmidi installation, "
+                "or pass --fallback-port <PORT_NAME> explicitly."
+            ) from virtual_err
+
+    @property
+    def shift_pressed(self):
+        with self._state_lock:
+            return bool(self._pressed_shift)
+
+    @property
+    def ctrl_pressed(self):
+        with self._state_lock:
+            return bool(self._pressed_ctrl)
+
+    @property
+    def cmd_pressed(self):
+        with self._state_lock:
+            return bool(self._pressed_cmd)
+
+    @property
+    def opt_pressed(self):
+        with self._state_lock:
+            return bool(self._pressed_opt)
+
     def _get_live_modifiers(self, event=None):
-        if event:
+        if event is not None:
             flags = coregraphics.CGEventGetFlags(event)
         else:
             flags = coregraphics.CGEventSourceFlagsState(0) | coregraphics.CGEventSourceFlagsState(1)
-        cmd = bool(flags & kCGEventFlagMaskCommand) or self.cmd_pressed
-        shift = bool(flags & kCGEventFlagMaskShift) or self.shift_pressed
-        ctrl = bool(flags & kCGEventFlagMaskControl) or self.ctrl_pressed
-        opt = bool(flags & kCGEventFlagMaskAlternate) or self.opt_pressed
+        cmd = bool(flags & kCGEventFlagMaskCommand)
+        shift = bool(flags & kCGEventFlagMaskShift)
+        ctrl = bool(flags & kCGEventFlagMaskControl)
+        opt = bool(flags & kCGEventFlagMaskAlternate)
+        with self._state_lock:
+            # Reconcile tracked left/right key sets with authoritative OS modifier flags
+            # so a missed key-up event (e.g., across focus changes) never leaves a modifier stuck.
+            if not cmd:
+                self._pressed_cmd.clear()
+            if not shift:
+                self._pressed_shift.clear()
+            if not ctrl:
+                self._pressed_ctrl.clear()
+            if not opt:
+                self._pressed_opt.clear()
         return cmd, shift, ctrl, opt
+
+    def _resolve_click_action(self, modifiers):
+        cmd, shift, ctrl, _opt = modifiers
+        if shift:
+            return CC_DEVICE_ON_OFF, "Shift + Click (Plugin On/Off A-B)"
+        if ctrl and cmd:
+            return CC_MONITORING_MODE, "Ctrl + Cmd + Click (Monitoring Mode)"
+        return CC_PLUGIN_TOGGLE, "Click (Toggle Plugin Window)"
 
     def _event_worker(self):
         while self.running:
@@ -231,17 +325,18 @@ class KeychronMidiBridge:
                     self._handle_knob_rotate(clockwise=clockwise, modifiers=modifiers)
                 elif task_type == 'click_down':
                     _, modifiers = item
-                    cmd, shift, ctrl, opt = modifiers
-                    if shift:
-                        self._send_button_press(CC_DEVICE_ON_OFF, "Shift + Click (Plugin On/Off A-B)")
-                    elif ctrl and cmd:
-                        self._send_button_press(CC_MONITORING_MODE, "Ctrl + Cmd + Click (Monitoring Mode)")
-                    else:
-                        self._send_button_press(CC_PLUGIN_TOGGLE, "Click (Toggle Plugin Window)")
+                    with self._state_lock:
+                        if self._active_click_cc is not None:
+                            continue
+                        cc, label = self._resolve_click_action(modifiers)
+                        self._active_click_cc = cc
+                    self._send_button_press(cc, label)
                 elif task_type == 'click_up':
-                    self._send_button_release(CC_DEVICE_ON_OFF, "Shift + Click")
-                    self._send_button_release(CC_PLUGIN_TOGGLE, "Click")
-                    self._send_button_release(CC_MONITORING_MODE, "Ctrl + Cmd + Click")
+                    with self._state_lock:
+                        cc = self._active_click_cc
+                        self._active_click_cc = None
+                    if cc is not None:
+                        self._send_button_release(cc, "Click")
             except Exception as e:
                 print(f"[ERROR] processing queued event: {e}")
             finally:
@@ -256,6 +351,15 @@ class KeychronMidiBridge:
         if event_type in (kCGEventKeyDown, kCGEventKeyUp):
             keycode = coregraphics.CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)
             if keycode in (VK_F17, VK_F18, VK_F19):
+                if keycode == VK_F18 and event_type == kCGEventKeyUp:
+                    with self._state_lock:
+                        was_active = self._f18_tap_active
+                        self._f18_tap_active = False
+                    if was_active:
+                        self.event_queue.put(('click_up', None))
+                        return None
+                    return event
+
                 if is_ableton_frontmost():
                     modifiers = self._get_live_modifiers(event)
                     cmd, shift, ctrl, opt = modifiers
@@ -268,10 +372,15 @@ class KeychronMidiBridge:
                         elif keycode == VK_F19:
                             self.event_queue.put(('rotate', True, modifiers))
                         elif keycode == VK_F18:
-                            self.event_queue.put(('click_down', modifiers))
-                    elif event_type == kCGEventKeyUp:
-                        if keycode == VK_F18:
-                            self.event_queue.put(('click_up', modifiers))
+                            is_repeat = bool(
+                                coregraphics.CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)
+                            )
+                            if not is_repeat:
+                                with self._state_lock:
+                                    should_enqueue = not self._f18_tap_active
+                                    self._f18_tap_active = True
+                                if should_enqueue:
+                                    self.event_queue.put(('click_down', modifiers))
 
                     # Return None to consume F17/F18/F19 key events so Ableton/macOS receives no raw key press
                     return None
@@ -315,57 +424,114 @@ class KeychronMidiBridge:
 
     def on_press(self, key):
         try:
-            if key in SHIFT_KEYS:
-                self.shift_pressed = True
-            elif key in CTRL_KEYS:
-                self.ctrl_pressed = True
-            elif key in CMD_KEYS:
-                self.cmd_pressed = True
-            elif key in OPT_KEYS:
-                self.opt_pressed = True
+            with self._state_lock:
+                if key in SHIFT_KEYS:
+                    self._pressed_shift.add(key)
+                    return
+                if key in CTRL_KEYS:
+                    self._pressed_ctrl.add(key)
+                    return
+                if key in CMD_KEYS:
+                    self._pressed_cmd.add(key)
+                    return
+                if key in OPT_KEYS:
+                    self._pressed_opt.add(key)
+                    return
 
-            elif hasattr(key, 'vk') and key.vk in NUMPAD_VK_MAP:
-                if self.ctrl_pressed:
+            if hasattr(key, 'vk') and key.vk in NUMPAD_VK_MAP:
+                with self._state_lock:
+                    if key.vk in self._active_numpad_ccs:
+                        return
+                if not is_ableton_frontmost():
+                    return
+                _cmd, _shift, ctrl, _opt = self._get_live_modifiers()
+                if ctrl:
                     cc_num, marker_idx = NUMPAD_VK_MAP[key.vk]
+                    with self._state_lock:
+                        if key.vk in self._active_numpad_ccs:
+                            return
+                        self._active_numpad_ccs[key.vk] = cc_num
                     self._send_button_press(cc_num, f"NumPad {marker_idx} -> Marker {marker_idx}")
 
             elif key == keyboard.Key.f13:
+                with self._state_lock:
+                    if self._f13_active:
+                        return
+                if not is_ableton_frontmost():
+                    return
+                with self._state_lock:
+                    if self._f13_active:
+                        return
+                    self._f13_active = True
                 print("[ACTION] F13 Button -> Open Plugin Menu")
                 subprocess.run(["open", "hammerspoon://pluginmenu"])
             elif key == keyboard.Key.f14:
+                with self._state_lock:
+                    if self._f14_active:
+                        return
+                if not is_ableton_frontmost():
+                    return
+                with self._state_lock:
+                    if self._f14_active:
+                        return
+                    self._f14_active = True
                 self._send_button_press(CC_BTN_F14, "F14 Button")
-            elif key == keyboard.Key.f15 and self._f15_action is None:
+            elif key == keyboard.Key.f15:
+                with self._state_lock:
+                    if self._f15_action is not None:
+                        return
+                if not is_ableton_frontmost():
+                    return
                 cmd, shift, ctrl, opt = self._get_live_modifiers()
                 # Leave Command-F15 available without toggling Main Mono.
-                self._f15_action = 'ignored' if cmd and not (shift or ctrl or opt) else 'mono'
-                if self._f15_action == 'mono':
+                action = 'ignored' if cmd and not (shift or ctrl or opt) else 'mono'
+                with self._state_lock:
+                    if self._f15_action is not None:
+                        return
+                    self._f15_action = action
+                if action == 'mono':
                     self._send_button_press(CC_BTN_F15, "F15 Button")
         except Exception as e:
             print(f"[ERROR] handling key press: {e}")
 
     def on_release(self, key):
         try:
-            if key in SHIFT_KEYS:
-                self.shift_pressed = False
-            elif key in CTRL_KEYS:
-                self.ctrl_pressed = False
-            elif key in CMD_KEYS:
-                self.cmd_pressed = False
-            elif key in OPT_KEYS:
-                self.opt_pressed = False
+            with self._state_lock:
+                if key in SHIFT_KEYS:
+                    self._pressed_shift.discard(key)
+                    return
+                if key in CTRL_KEYS:
+                    self._pressed_ctrl.discard(key)
+                    return
+                if key in CMD_KEYS:
+                    self._pressed_cmd.discard(key)
+                    return
+                if key in OPT_KEYS:
+                    self._pressed_opt.discard(key)
+                    return
 
-            elif hasattr(key, 'vk') and key.vk in NUMPAD_VK_MAP:
-                cc_num, _ = NUMPAD_VK_MAP[key.vk]
-                self._send_button_release(cc_num, "NumPad")
+            if hasattr(key, 'vk') and key.vk in NUMPAD_VK_MAP:
+                with self._state_lock:
+                    cc_num = self._active_numpad_ccs.pop(key.vk, None)
+                if cc_num is not None:
+                    self._send_button_release(cc_num, "NumPad")
 
+            elif key == keyboard.Key.f13:
+                with self._state_lock:
+                    self._f13_active = False
             elif key == keyboard.Key.f14:
-                self._send_button_release(CC_BTN_F14, "F14 Button")
+                with self._state_lock:
+                    was_active = self._f14_active
+                    self._f14_active = False
+                if was_active:
+                    self._send_button_release(CC_BTN_F14, "F14 Button")
             elif key == keyboard.Key.f15:
-                action, self._f15_action = self._f15_action, None
+                with self._state_lock:
+                    action, self._f15_action = self._f15_action, None
                 if action == 'mono':
                     self._send_button_release(CC_BTN_F15, "F15 Button")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[ERROR] handling key release: {e}")
 
     def _handle_knob_rotate(self, clockwise=True, modifiers=None):
         val = min(127, 64 + self.step_size) if clockwise else max(0, 64 - self.step_size)
@@ -377,43 +543,42 @@ class KeychronMidiBridge:
             cmd, shift, ctrl, opt = modifiers
 
         if ctrl and shift:
-            msg = mido.Message('control_change', channel=self.channel, control=CC_CUE_VOLUME, value=val)
-            self.outport.send(msg)
+            self._send_cc(CC_CUE_VOLUME, val, "Ctrl + Shift + Knob (Cue Volume)")
             print(f"{direction} | Ctrl + Shift + Knob (Cue Volume) -> CC {CC_CUE_VOLUME} (Val {val})")
 
         elif cmd and shift:
-            msg = mido.Message('control_change', channel=self.channel, control=CC_PAN, value=val)
-            self.outport.send(msg)
+            self._send_cc(CC_PAN, val, "CMD + Shift + Knob (Pan)")
             print(f"{direction} | CMD + Shift + Knob (Pan) -> CC {CC_PAN} (Val {val})")
 
         elif shift and not cmd and not ctrl and not opt:
-            msg = mido.Message('control_change', channel=self.channel, control=CC_TIMELINE_SCRUB, value=val)
-            self.outport.send(msg)
+            self._send_cc(CC_TIMELINE_SCRUB, val, "Shift + Knob (Timeline Scrub)")
             print(f"{direction} | Shift + Knob (Timeline Scrub) -> CC {CC_TIMELINE_SCRUB} (Val {val})")
 
         elif cmd and not ctrl and not opt:
-            msg = mido.Message('control_change', channel=self.channel, control=CC_VOLUME, value=val)
-            self.outport.send(msg)
+            self._send_cc(CC_VOLUME, val, "CMD + Knob (Volume)")
             print(f"{direction} | CMD + Knob (Volume) -> CC {CC_VOLUME} (Val {val})")
 
         elif ctrl and not cmd and not opt:
-            msg = mido.Message('control_change', channel=self.channel, control=CC_DEVICE_NAV, value=val)
-            self.outport.send(msg)
+            self._send_cc(CC_DEVICE_NAV, val, "CTRL + Knob (Device Nav)")
             print(f"{direction} | CTRL + Knob (Device Nav) -> CC {CC_DEVICE_NAV} (Val {val})")
 
         elif opt and not cmd and not ctrl and not shift:
-            msg = mido.Message('control_change', channel=self.channel, control=CC_CLIP_GAIN, value=val)
-            self.outport.send(msg)
+            self._send_cc(CC_CLIP_GAIN, val, "Option + Knob (Clip Gain)")
             print(f"{direction} | Option + Knob (Clip Gain) -> CC {CC_CLIP_GAIN} (Val {val})")
+
+    def _send_cc(self, cc, value, label):
+        msg = mido.Message('control_change', channel=self.channel, control=cc, value=value)
+        try:
+            self.outport.send(msg)
+        except Exception as e:
+            print(f"[ERROR] Failed to send MIDI CC {cc} (Val {value}) for {label}: {e}")
 
     def _send_button_press(self, cc, name):
         print(f"[BTN] {name} Pressed -> CC {cc} (127)")
-        msg = mido.Message('control_change', channel=self.channel, control=cc, value=127)
-        self.outport.send(msg)
+        self._send_cc(cc, 127, name)
 
     def _send_button_release(self, cc, name):
-        msg = mido.Message('control_change', channel=self.channel, control=cc, value=0)
-        self.outport.send(msg)
+        self._send_cc(cc, 0, f"{name} Release")
 
     def cleanup(self):
         self.running = False
@@ -471,11 +636,43 @@ class KeychronMidiBridge:
             self.cleanup()
 
 
-if __name__ == '__main__':
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Keychron Rotary Knob & NumPad to Virtual MIDI Bridge")
-    parser.add_argument('--step', type=int, default=1, help="Step multiplier (default: 1)")
-    parser.add_argument('--channel', type=int, default=16, help="MIDI Channel 1-16 (default: 16)")
-    args = parser.parse_args()
+    parser.add_argument(
+        '--step',
+        type=int,
+        default=1,
+        help=f"Step multiplier {MIN_STEP_SIZE}-{MAX_STEP_SIZE} (default: 1)",
+    )
+    parser.add_argument(
+        '--channel',
+        type=int,
+        default=16,
+        help=f"MIDI Channel {MIN_MIDI_CHANNEL}-{MAX_MIDI_CHANNEL} (default: 16)",
+    )
+    parser.add_argument(
+        '--fallback-port',
+        type=str,
+        default=None,
+        help="Explicit named MIDI output port to use if virtual port creation fails",
+    )
+    args = parser.parse_args(argv)
+    if not (MIN_STEP_SIZE <= args.step <= MAX_STEP_SIZE):
+        parser.error(f"--step must be between {MIN_STEP_SIZE} and {MAX_STEP_SIZE} (got {args.step})")
+    if not (MIN_MIDI_CHANNEL <= args.channel <= MAX_MIDI_CHANNEL):
+        parser.error(f"--channel must be between {MIN_MIDI_CHANNEL} and {MAX_MIDI_CHANNEL} (got {args.channel})")
+    return args
 
-    bridge = KeychronMidiBridge(step_size=args.step, channel=args.channel - 1)
+
+if __name__ == '__main__':
+    args = parse_args()
+    try:
+        bridge = KeychronMidiBridge(
+            step_size=args.step,
+            channel=args.channel - 1,
+            fallback_port=args.fallback_port,
+        )
+    except Exception as exc:
+        print(f"[FATAL ERROR] {exc}", file=sys.stderr)
+        sys.exit(1)
     bridge.run()
