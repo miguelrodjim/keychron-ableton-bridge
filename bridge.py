@@ -7,11 +7,16 @@ Uses selective macOS Quartz CGEventTap to suppress raw F17/F18/F19 key events wh
 """
 
 import sys
+import os
 import time
+import errno
+import fcntl
+import signal
+import tempfile
 import subprocess
 import argparse
 import ctypes
-import queue
+import collections
 import threading
 import mido
 from pynput import keyboard
@@ -171,6 +176,140 @@ MIN_STEP_SIZE = 1
 MAX_STEP_SIZE = 63
 MIN_MIDI_CHANNEL = 1
 MAX_MIDI_CHANNEL = 16
+DEFAULT_QUEUE_MAXSIZE = 64
+DEFAULT_LOCK_FILE = os.path.join(tempfile.gettempdir(), "keychron-ableton-bridge.lock")
+
+
+class AlreadyRunningError(RuntimeError):
+    """Raised when another instance of the bridge already holds the instance lock."""
+
+
+class InstanceLock:
+    """Non-blocking OS advisory lock preventing concurrent bridge instances.
+
+    Uses fcntl.flock() so stale lock files left by crashed/SIGKILL'd processes
+    are automatically released by the kernel and can be reacquired safely.
+    The lock file is intentionally not unlinked on release to avoid inode races.
+    """
+
+    def __init__(self, path=DEFAULT_LOCK_FILE):
+        self.path = path
+        self._fd = None
+
+    def acquire(self):
+        if self._fd is not None:
+            return
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as err:
+            existing_pid = self._read_pid(fd)
+            os.close(fd)
+            if err.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                pid_msg = f" (PID {existing_pid})" if existing_pid else ""
+                raise AlreadyRunningError(
+                    f"Another Keychron MIDI Bridge instance is already running{pid_msg} (lock: {self.path})."
+                ) from err
+            raise
+
+        self._fd = fd
+        self._write_pid(fd, os.getpid())
+
+    def release(self):
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            os.ftruncate(fd, 0)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _read_pid(fd):
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 32).decode("ascii", errors="ignore").strip()
+            return raw if raw.isdigit() else None
+        except OSError:
+            return None
+
+    @staticmethod
+    def _write_pid(fd, pid):
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{pid}\n".encode("ascii"))
+        except OSError:
+            pass
+
+
+class BoundedEventQueue:
+    """Thread-safe non-blocking bounded queue with rotate coalescing on overflow.
+
+    Policy:
+    - Never blocks the producer (safe for Quartz CGEventTap callbacks).
+    - On overflow, evicts the oldest pending 'rotate' event before dropping
+      any new event so button lifecycle ('click_down' / 'click_up') is preserved.
+    """
+
+    def __init__(self, maxsize=DEFAULT_QUEUE_MAXSIZE):
+        if maxsize < 1:
+            raise ValueError(f"queue maxsize must be >= 1, got {maxsize}")
+        self.maxsize = maxsize
+        self._deque = collections.deque()
+        self._cond = threading.Condition()
+        self._closed = False
+        self.dropped_events = 0
+
+    def put(self, item):
+        with self._cond:
+            if self._closed:
+                return False
+            if len(self._deque) >= self.maxsize:
+                if not self._evict_oldest_rotate():
+                    self.dropped_events += 1
+                    return False
+                self.dropped_events += 1
+            self._deque.append(item)
+            self._cond.notify()
+            return True
+
+    def _evict_oldest_rotate(self):
+        for idx, queued in enumerate(self._deque):
+            if queued and queued[0] == 'rotate':
+                del self._deque[idx]
+                return True
+        return False
+
+    def get(self, timeout=0.1):
+        with self._cond:
+            if not self._deque and not self._closed:
+                self._cond.wait(timeout=timeout)
+            if not self._deque:
+                return None
+            return self._deque.popleft()
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def __len__(self):
+        with self._cond:
+            return len(self._deque)
+
+    def empty(self):
+        with self._cond:
+            return len(self._deque) == 0
 
 
 def _validate_step_size(step_size):
@@ -190,11 +329,22 @@ def _validate_channel_index(channel):
 
 
 class KeychronMidiBridge:
-    def __init__(self, step_size=1, channel=MIDI_CHANNEL, fallback_port=None):
+    def __init__(
+        self,
+        step_size=1,
+        channel=MIDI_CHANNEL,
+        fallback_port=None,
+        queue_maxsize=DEFAULT_QUEUE_MAXSIZE,
+        instance_lock=None,
+    ):
         self.step_size = _validate_step_size(step_size)
         self.channel = _validate_channel_index(channel)
         self.fallback_port = fallback_port
+        self._instance_lock = instance_lock
         self._state_lock = threading.RLock()
+        self._cleanup_lock = threading.Lock()
+        self._cleaned_up = False
+        self._stop_event = threading.Event()
         self._pressed_shift = set()
         self._pressed_ctrl = set()
         self._pressed_cmd = set()
@@ -212,7 +362,7 @@ class KeychronMidiBridge:
         self._tap_callback_ref = None
         self.listener = None
 
-        self.event_queue = queue.Queue()
+        self.event_queue = BoundedEventQueue(maxsize=queue_maxsize)
         self.worker_thread = None
         self.running = False
 
@@ -312,10 +462,11 @@ class KeychronMidiBridge:
         return CC_PLUGIN_TOGGLE, "Click (Toggle Plugin Window)"
 
     def _event_worker(self):
-        while self.running:
-            try:
-                item = self.event_queue.get(timeout=0.1)
-            except queue.Empty:
+        while self.running or not self.event_queue.empty():
+            item = self.event_queue.get(timeout=0.1)
+            if item is None:
+                if not self.running:
+                    break
                 continue
 
             try:
@@ -339,8 +490,6 @@ class KeychronMidiBridge:
                         self._send_button_release(cc, "Click")
             except Exception as e:
                 print(f"[ERROR] processing queued event: {e}")
-            finally:
-                self.event_queue.task_done()
 
     def _quartz_tap_callback(self, proxy, event_type, event, refcon):
         if event_type in (kCGEventTapDisabledByTimeout, kCGEventTapDisabledByUserInput):
@@ -412,9 +561,10 @@ class KeychronMidiBridge:
             )
 
         if not self.tap_port:
-            print("[FATAL ERROR] Unable to create macOS Quartz CGEventTap for F17/F18/F19 key suppression.")
-            print("              Please ensure Terminal / Python has Accessibility permissions in macOS System Settings.")
-            sys.exit(1)
+            raise RuntimeError(
+                "Unable to create macOS Quartz CGEventTap for F17/F18/F19 key suppression. "
+                "Please ensure Terminal / Python has Accessibility permissions in macOS System Settings."
+            )
 
         self.tap_source = corefoundation.CFMachPortCreateRunLoopSource(None, self.tap_port, 0)
         self.run_loop = corefoundation.CFRunLoopGetCurrent()
@@ -580,8 +730,21 @@ class KeychronMidiBridge:
     def _send_button_release(self, cc, name):
         self._send_cc(cc, 0, f"{name} Release")
 
-    def cleanup(self):
+    def request_stop(self):
         self.running = False
+        self._stop_event.set()
+        self.event_queue.close()
+
+    def cleanup(self):
+        with self._cleanup_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
+
+        # 1. Signal producers and worker to stop accepting/waiting for events.
+        self.request_stop()
+
+        # 2. Disable and tear down Quartz EventTap first so no new tap callbacks fire.
         if self.tap_port:
             try:
                 coregraphics.CGEventTapEnable(self.tap_port, False)
@@ -604,35 +767,68 @@ class KeychronMidiBridge:
             except Exception:
                 pass
             self.tap_port = None
-        if hasattr(self, 'outport') and self.outport:
+
+        # 3. Stop and join keyboard listener before closing MIDI output.
+        listener = self.listener
+        if listener is not None:
             try:
-                self.outport.close()
+                if listener.is_alive():
+                    listener.stop()
+                listener.join(timeout=2.0)
             except Exception:
                 pass
+            self.listener = None
+
+        # 4. Join worker thread before closing MIDI output so it never sends to a closed port.
+        worker = self.worker_thread
+        if worker is not None and worker is not threading.current_thread():
+            try:
+                if worker.is_alive():
+                    worker.join(timeout=2.0)
+            except Exception:
+                pass
+            self.worker_thread = None
+
+        # 5. Close MIDI output port.
+        outport = getattr(self, 'outport', None)
+        if outport is not None:
+            try:
+                outport.close()
+            except Exception:
+                pass
+            self.outport = None
+
+        # 6. Release single-instance lock last.
+        lock = self._instance_lock
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
+            self._instance_lock = None
 
     def run(self):
         self.running = True
-        self.worker_thread = threading.Thread(target=self._event_worker, daemon=True)
-        self.worker_thread.start()
-
-        self._init_quartz_tap()
-
-        self.listener = keyboard.Listener(
-            on_press=self.on_press,
-            on_release=self.on_release
-        )
+        self._stop_event.clear()
+        self._cleaned_up = False
 
         try:
+            self.worker_thread = threading.Thread(target=self._event_worker, daemon=True)
+            self.worker_thread.start()
+
+            self._init_quartz_tap()
+
+            self.listener = keyboard.Listener(
+                on_press=self.on_press,
+                on_release=self.on_release
+            )
             self.listener.start()
             print("[RUNNING] Event tap & MIDI bridge active. Press Ctrl+C to exit.")
-            while self.listener.is_alive():
+            while self.listener.is_alive() and not self._stop_event.is_set():
                 corefoundation.CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, False)
         except KeyboardInterrupt:
             print("\n[STOPPING] Keychron MIDI Bridge terminating...")
         finally:
-            self.running = False
-            if self.listener and self.listener.is_alive():
-                self.listener.stop()
             self.cleanup()
 
 
@@ -656,6 +852,12 @@ def parse_args(argv=None):
         default=None,
         help="Explicit named MIDI output port to use if virtual port creation fails",
     )
+    parser.add_argument(
+        '--lock-file',
+        type=str,
+        default=DEFAULT_LOCK_FILE,
+        help=f"Path to single-instance lock file (default: {DEFAULT_LOCK_FILE})",
+    )
     args = parser.parse_args(argv)
     if not (MIN_STEP_SIZE <= args.step <= MAX_STEP_SIZE):
         parser.error(f"--step must be between {MIN_STEP_SIZE} and {MAX_STEP_SIZE} (got {args.step})")
@@ -664,15 +866,41 @@ def parse_args(argv=None):
     return args
 
 
-if __name__ == '__main__':
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
+    lock = InstanceLock(path=args.lock_file)
+    try:
+        lock.acquire()
+    except Exception as exc:
+        print(f"[FATAL ERROR] {exc}", file=sys.stderr)
+        return 1
+
     try:
         bridge = KeychronMidiBridge(
             step_size=args.step,
             channel=args.channel - 1,
             fallback_port=args.fallback_port,
+            instance_lock=lock,
         )
     except Exception as exc:
+        lock.release()
         print(f"[FATAL ERROR] {exc}", file=sys.stderr)
-        sys.exit(1)
-    bridge.run()
+        return 1
+
+    def _handle_signal(signum, _frame):
+        print(f"\n[STOPPING] Received signal {signum}, shutting down...")
+        bridge.request_stop()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    try:
+        bridge.run()
+    except Exception as exc:
+        print(f"[FATAL ERROR] {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
