@@ -94,6 +94,25 @@ See `examples/hammerspoon_auto_start.lua` for a Hammerspoon configuration that a
 - `Start_Keychron_MIDI.command`: Double-click launcher that creates the venv and starts the bridge.
 - `examples/hammerspoon_auto_start.lua`: Example Hammerspoon configuration for auto-start/stop.
 
+## Testing
+
+Run the automated unit test suite (mocks CoreGraphics/CoreMIDI so no hardware is required):
+
+```bash
+./venv/bin/python -m unittest discover -s tests -v
+```
+
+### Manual macOS / Ableton Live Checks
+
+Before releasing changes, validate with the Keychron K17 Max and Ableton Live 12:
+
+- Virtual port `Keychron K17 Max MIDI` appears in Live and receives Channel 16 CCs.
+- Plain knob rotation and `Option + Shift + knob` still reach Hammerspoon for TotalMix volume when Live is frontmost.
+- `F13–F15` and `Ctrl + NumPad 1–9` do not trigger outside Ableton Live.
+- Holding `Shift + Click` or `Ctrl + Cmd + Click` and switching apps before release still releases only the pressed CC.
+- Launching a second bridge instance exits with an already-running error; quitting Live via Hammerspoon stops only the owned bridge process.
+- Running `./Start_Keychron_MIDI.command --setup-only` succeeds on a clean or incomplete `venv`.
+
 ## License
 
 MIT License.
