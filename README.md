@@ -31,11 +31,22 @@ The knob sends F17/F19 for rotation and F18 for a click. The bridge handles the 
 
 TotalMix volume changes are relative 1 dB steps and require StudioMeterHost running locally. The bridge is started by the matching [Hammerspoon configuration](https://github.com/miguelrodjim/les-macos-hammerspoon). Hammerspoon also handles Ctrl + NumPad 0 and F13.
 
-## Requirements
+## Requirements & Supported Versions
 
 - macOS 12+
-- Python 3.10+
+- Python 3.9–3.12 (3.10+ recommended)
+- Ableton Live 12 (`com.ableton.live`)
 - Keychron K17 Max keyboard
+- Python packages (installed from `requirements.txt`):
+  - `mido>=1.3.0`
+  - `python-rtmidi>=1.5.0`
+  - `pynput>=1.7.0`
+
+### macOS Permissions
+
+Grant **Accessibility** permission (`System Settings → Privacy & Security → Accessibility`) to the app running the bridge (Terminal, iTerm2, or Hammerspoon) so the Quartz `CGEventTap` can intercept and suppress `F17/F18/F19` when Ableton Live is frontmost.
+
+For the full MIDI/IPC wire protocol and cross-repo compatibility matrix, see [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Installation
 
@@ -71,9 +82,14 @@ Or directly with Python:
 ### Command Line Options
 
 ```bash
-./venv/bin/python bridge.py --step 2      # Step multiplier (default: 1)
-./venv/bin/python bridge.py --channel 16  # MIDI channel 1-16 (default: 16)
+./venv/bin/python bridge.py --step 2                         # Step multiplier 1-63 (default: 1)
+./venv/bin/python bridge.py --channel 16                     # MIDI channel 1-16 (default: 16)
+./venv/bin/python bridge.py --fallback-port "IAC Driver Bus 1"  # Explicit fallback if virtual port fails
+./venv/bin/python bridge.py --lock-file /tmp/custom.lock     # Override single-instance lock path
+./venv/bin/python bridge.py --verbose                        # Log individual knob/button events
 ```
+
+By default, routine per-gesture logs are suppressed; startup status, warnings, and errors are always printed. Pass `--verbose` when debugging mappings.
 
 ### Auto-start with Ableton Live
 
@@ -88,11 +104,19 @@ See `examples/hammerspoon_auto_start.lua` for a Hammerspoon configuration that a
 5. Set Output to `None`
 6. Enable Track and Remote for the `Keychron K17 Max MIDI` input in the MIDI Ports table
 
+## Troubleshooting
+
+- **`Unable to create macOS Quartz CGEventTap`**: Enable Accessibility permission for Terminal / Hammerspoon in `System Settings → Privacy & Security → Accessibility`, then restart the bridge.
+- **`Failed to create virtual MIDI port`**: Verify `python-rtmidi` is installed (`./Start_Keychron_MIDI.command --setup-only`) and CoreMIDI is available. Only pass `--fallback-port` if you intentionally want to target an existing port.
+- **`Another Keychron MIDI Bridge instance is already running`**: Stop the existing manual or Hammerspoon-managed instance before starting another.
+- **No response in Ableton Live**: Confirm Live is frontmost, `AAKeychron_Live12` is selected as the Control Surface with input `Keychron K17 Max MIDI`, and `Track` + `Remote` are enabled for that input. Run with `--verbose` to inspect emitted CCs.
+
 ## Architecture
 
-- `bridge.py`: Main daemon. Uses `pynput` for key capture, `mido` for virtual MIDI output, and CoreGraphics for native scroll synthesis.
-- `Start_Keychron_MIDI.command`: Double-click launcher that creates the venv and starts the bridge.
-- `examples/hammerspoon_auto_start.lua`: Example Hammerspoon configuration for auto-start/stop.
+- `bridge.py`: Main daemon. Uses `pynput` for key capture, `mido` for virtual MIDI output, and CoreGraphics `CGEventTap` for selective `F17/F18/F19` handling.
+- `Start_Keychron_MIDI.command`: Launcher that validates/repairs `venv` from `requirements.txt` and starts the bridge (`--setup-only` supported).
+- `examples/hammerspoon_auto_start.lua`: Example Hammerspoon configuration for owned auto-start/stop with Ableton Live.
+- `docs/PROTOCOL.md`: Shared MIDI/IPC protocol and compatibility matrix across the three repos.
 
 ## Testing
 
@@ -115,4 +139,4 @@ Before releasing changes, validate with the Keychron K17 Max and Ableton Live 12
 
 ## License
 
-MIT License.
+MIT License. See [LICENSE](LICENSE).

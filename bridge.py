@@ -336,10 +336,12 @@ class KeychronMidiBridge:
         fallback_port=None,
         queue_maxsize=DEFAULT_QUEUE_MAXSIZE,
         instance_lock=None,
+        verbose=False,
     ):
         self.step_size = _validate_step_size(step_size)
         self.channel = _validate_channel_index(channel)
         self.fallback_port = fallback_port
+        self.verbose = verbose
         self._instance_lock = instance_lock
         self._state_lock = threading.RLock()
         self._cleanup_lock = threading.Lock()
@@ -369,18 +371,19 @@ class KeychronMidiBridge:
         self.outport = self._open_midi_output(fallback_port=fallback_port)
 
         print(f"[MIDI] Channel: {self.channel + 1} (isolated from Arturia)")
-        print("[READY] Control layers active:")
-        print("   - CTRL + Knob         -> Device/Plugin Navigation (CC 88)")
-        print("   - CMD + Knob          -> Track Volume (CC 80, 0.5 dB steps)")
-        print("   - CMD + Shift + Knob  -> Track Pan (CC 85, 5 pt steps)")
-        print("   - Ctrl + Shift + Knob -> Cue Volume (CC 104)")
-        print("   - Click (F18)         -> Toggle Plugin Window (CC 81)")
-        print("   - Shift + Click (F18) -> Toggle Device On/Off A/B (CC 87)")
-        print("   - Ctrl+Cmd+Click(F18) -> Cycle Track Monitoring Mode (CC 103)")
-        print("   - NumPad 1-9          -> Marker/Locator Jump 1-9 (CC 91-99)")
-        print("   - F13                 -> Open Plugin Menu")
-        print("   - F14, F15            -> Metronome, Main Mono (CC 101, 102)")
-        print("=" * 70)
+        if self.verbose:
+            print("[READY] Control layers active:")
+            print("   - CTRL + Knob         -> Device/Plugin Navigation (CC 88)")
+            print("   - CMD + Knob          -> Track Volume (CC 80, 0.5 dB steps)")
+            print("   - CMD + Shift + Knob  -> Track Pan (CC 85, 5 pt steps)")
+            print("   - Ctrl + Shift + Knob -> Cue Volume (CC 104)")
+            print("   - Click (F18)         -> Toggle Plugin Window (CC 81)")
+            print("   - Shift + Click (F18) -> Toggle Device On/Off A/B (CC 87)")
+            print("   - Ctrl+Cmd+Click(F18) -> Cycle Track Monitoring Mode (CC 103)")
+            print("   - NumPad 1-9          -> Marker/Locator Jump 1-9 (CC 91-99)")
+            print("   - F13                 -> Open Plugin Menu")
+            print("   - F14, F15            -> Metronome, Main Mono (CC 101, 102)")
+            print("=" * 70)
 
     def _open_midi_output(self, fallback_port=None):
         try:
@@ -613,7 +616,8 @@ class KeychronMidiBridge:
                     if self._f13_active:
                         return
                     self._f13_active = True
-                print("[ACTION] F13 Button -> Open Plugin Menu")
+                if self.verbose:
+                    print("[ACTION] F13 Button -> Open Plugin Menu")
                 subprocess.run(["open", "hammerspoon://pluginmenu"])
             elif key == keyboard.Key.f14:
                 with self._state_lock:
@@ -683,6 +687,10 @@ class KeychronMidiBridge:
         except Exception as e:
             print(f"[ERROR] handling key release: {e}")
 
+    def _log_verbose(self, message):
+        if self.verbose:
+            print(message)
+
     def _handle_knob_rotate(self, clockwise=True, modifiers=None):
         val = min(127, 64 + self.step_size) if clockwise else max(0, 64 - self.step_size)
         direction = "CW" if clockwise else "CCW"
@@ -694,27 +702,27 @@ class KeychronMidiBridge:
 
         if ctrl and shift:
             self._send_cc(CC_CUE_VOLUME, val, "Ctrl + Shift + Knob (Cue Volume)")
-            print(f"{direction} | Ctrl + Shift + Knob (Cue Volume) -> CC {CC_CUE_VOLUME} (Val {val})")
+            self._log_verbose(f"{direction} | Ctrl + Shift + Knob (Cue Volume) -> CC {CC_CUE_VOLUME} (Val {val})")
 
         elif cmd and shift:
             self._send_cc(CC_PAN, val, "CMD + Shift + Knob (Pan)")
-            print(f"{direction} | CMD + Shift + Knob (Pan) -> CC {CC_PAN} (Val {val})")
+            self._log_verbose(f"{direction} | CMD + Shift + Knob (Pan) -> CC {CC_PAN} (Val {val})")
 
         elif shift and not cmd and not ctrl and not opt:
             self._send_cc(CC_TIMELINE_SCRUB, val, "Shift + Knob (Timeline Scrub)")
-            print(f"{direction} | Shift + Knob (Timeline Scrub) -> CC {CC_TIMELINE_SCRUB} (Val {val})")
+            self._log_verbose(f"{direction} | Shift + Knob (Timeline Scrub) -> CC {CC_TIMELINE_SCRUB} (Val {val})")
 
         elif cmd and not ctrl and not opt:
             self._send_cc(CC_VOLUME, val, "CMD + Knob (Volume)")
-            print(f"{direction} | CMD + Knob (Volume) -> CC {CC_VOLUME} (Val {val})")
+            self._log_verbose(f"{direction} | CMD + Knob (Volume) -> CC {CC_VOLUME} (Val {val})")
 
         elif ctrl and not cmd and not opt:
             self._send_cc(CC_DEVICE_NAV, val, "CTRL + Knob (Device Nav)")
-            print(f"{direction} | CTRL + Knob (Device Nav) -> CC {CC_DEVICE_NAV} (Val {val})")
+            self._log_verbose(f"{direction} | CTRL + Knob (Device Nav) -> CC {CC_DEVICE_NAV} (Val {val})")
 
         elif opt and not cmd and not ctrl and not shift:
             self._send_cc(CC_CLIP_GAIN, val, "Option + Knob (Clip Gain)")
-            print(f"{direction} | Option + Knob (Clip Gain) -> CC {CC_CLIP_GAIN} (Val {val})")
+            self._log_verbose(f"{direction} | Option + Knob (Clip Gain) -> CC {CC_CLIP_GAIN} (Val {val})")
 
     def _send_cc(self, cc, value, label):
         msg = mido.Message('control_change', channel=self.channel, control=cc, value=value)
@@ -724,7 +732,7 @@ class KeychronMidiBridge:
             print(f"[ERROR] Failed to send MIDI CC {cc} (Val {value}) for {label}: {e}")
 
     def _send_button_press(self, cc, name):
-        print(f"[BTN] {name} Pressed -> CC {cc} (127)")
+        self._log_verbose(f"[BTN] {name} Pressed -> CC {cc} (127)")
         self._send_cc(cc, 127, name)
 
     def _send_button_release(self, cc, name):
@@ -858,6 +866,11 @@ def parse_args(argv=None):
         default=DEFAULT_LOCK_FILE,
         help=f"Path to single-instance lock file (default: {DEFAULT_LOCK_FILE})",
     )
+    parser.add_argument(
+        '--verbose',
+        action='store_true',
+        help="Log individual knob rotations, button presses, and startup control map",
+    )
     args = parser.parse_args(argv)
     if not (MIN_STEP_SIZE <= args.step <= MAX_STEP_SIZE):
         parser.error(f"--step must be between {MIN_STEP_SIZE} and {MAX_STEP_SIZE} (got {args.step})")
@@ -881,6 +894,7 @@ def main(argv=None):
             channel=args.channel - 1,
             fallback_port=args.fallback_port,
             instance_lock=lock,
+            verbose=args.verbose,
         )
     except Exception as exc:
         lock.release()
